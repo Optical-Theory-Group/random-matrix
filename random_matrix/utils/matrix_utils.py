@@ -386,6 +386,74 @@ def get_closest_unitary_approximation(
     return u @ vh
 
 
+def _swap_halves(matrix: np.ndarray | cp.ndarray) -> np.ndarray | cp.ndarray:
+    """Return U0 @ matrix, where U0 = [[0, I], [I, 0]] is the empty-slab S."""
+    xp = cp.get_array_module(matrix)
+    half = matrix.shape[-2] // 2
+    return xp.concatenate((matrix[..., half:, :], matrix[..., :half, :]), axis=-2)
+
+
+def get_unitary_from_generator(
+    random_part: np.ndarray | cp.ndarray,
+    mean_scattered: np.ndarray | cp.ndarray,
+    center: bool = False,
+) -> np.ndarray | cp.ndarray:
+    """Build unitary slab S matrices as S = U0 exp(Z) with Z anti-Hermitian.
+
+    random_part: zero-mean sampled part of S, shape (N, N) or (M, N, N),
+        laid out as [[r, t2], [t, r2]] (no identity, no mean).
+    mean_scattered: mean of the scattered part of S, shape (N, N)
+        (i.e. <S> - U0, as stored in mean_S).
+
+    With Y = U0 @ random_part and M = U0 @ mean_scattered,
+        Z = (Y - Y^dag) / sqrt(2) + (M - M^dag) / 2.
+    The sqrt(2) keeps the variance of every element equal to that of Y, so
+    the scattered power is unchanged. Only the phase (anti-Hermitian) part of
+    the mean is used: the extinction then follows from unitarity,
+    <S> = U0 (I + (M - M^dag)/2 - <Z^dag Z>/2 + ...), which is the optical
+    theorem. Unlike the polar projection, this keeps the extinction.
+
+    Reciprocity S = w* S^T w is preserved when random_part and mean_scattered
+    satisfy it, because w commutes with U0.
+
+    center: if True (and more than one matrix is given), subtract the batch
+    average of random_part from every matrix and rescale by sqrt(M/(M-1)), so
+    the random parts of the batch average exactly to zero while each element
+    keeps its variance. A finite pool otherwise keeps a leftover average
+    (~1/sqrt(M) of each element) that is the same in every slab drawn from
+    the pool; in a cascade it adds up in phase and makes the coherent beam
+    decay faster than Beer-Lambert. Each slab stays exactly unitary and
+    reciprocal (the batch average of reciprocal matrices is reciprocal).
+    """
+    xp = cp.get_array_module(random_part)
+    single = random_part.ndim == 2
+    batch = random_part[None] if single else random_part
+
+    num_matrices = len(batch)
+    if center and num_matrices > 1:
+        batch_mean = batch.mean(axis=0)
+        rescale = np.sqrt(num_matrices / (num_matrices - 1))
+        centered = xp.empty_like(batch)
+        for idx in range(num_matrices):
+            centered[idx] = (batch[idx] - batch_mean) * rescale
+        batch = centered
+
+    M = _swap_halves(mean_scattered)
+    mean_generator = (M - M.conj().T) / 2
+
+    output = xp.empty_like(batch)
+    for idx in range(len(batch)):
+        Y = _swap_halves(batch[idx])
+        Z = (Y - Y.conj().T) / np.sqrt(2) + mean_generator
+        H = -1j * Z
+        H = (H + H.conj().T) / 2  # Hermitian up to round-off; make it exact
+        eigenvalues, V = xp.linalg.eigh(H)
+        exp_Z = (V * xp.exp(1j * eigenvalues)) @ V.conj().T
+        output[idx] = _swap_halves(exp_Z)
+
+    return output[0] if single else output
+
+
 def get_exchange_matrix(
     size: int, use_cupy: bool = False
 ) -> np.ndarray | cp.ndarray:

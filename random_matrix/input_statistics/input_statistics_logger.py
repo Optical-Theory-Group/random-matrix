@@ -216,6 +216,7 @@ class InputStatisticsManagerLogger(InputStatisticsLogger):
             "volumes": "Calculating volumes...",
             "a_matrix_values_exists": "Amplitude matrix values have already been computed.",
             "a_matrix": "Calculating amplitude matrix values...",
+            "cell_kernel": "Amplitude matrix values exist but lack the cell-integrated kernel ({keys}). Calculating it...",
             "cholesky_blocks_exists": "Cholesky blocks have already been computed.",
             "cholesky_blocks": "Calculating choesky matrix blocks...",
             "real_covariance_exists": "Covariance matrix for block {block} exists. Loading...",

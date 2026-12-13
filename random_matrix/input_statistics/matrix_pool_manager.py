@@ -20,6 +20,16 @@ import h5py
 import pickle
 
 
+def _assemble_blocks(top_left, top_right, bottom_left, bottom_right):
+    """[[top_left, top_right], [bottom_left, bottom_right]] along the last
+    two axes. Works for single (n, n) and batched (M, n, n) arrays, with
+    NumPy or CuPy (CuPy has no block())."""
+    xp = cp.get_array_module(top_left)
+    top = xp.concatenate((top_left, top_right), axis=-1)
+    bottom = xp.concatenate((bottom_left, bottom_right), axis=-1)
+    return xp.concatenate((top, bottom), axis=-2)
+
+
 class MatrixPoolManager:
     def __init__(
         self,
@@ -46,6 +56,16 @@ class MatrixPoolManager:
         self.matrix_pools_paths = paths.MatrixPoolsPaths(simulation_name, base_path)
 
         self._S_sampler_impl = self._S_sampler_separate
+        # How symmetrize=True makes slabs unitary:
+        #   "generator": S = U0 exp(Z), Z anti-Hermitian (keeps the extinction)
+        #   "polar":     closest unitary (SVD) to the raw matrix (old behaviour;
+        #                removes the extinction term of the mean)
+        self.unitary_method = "generator"
+        # With unitary_method="generator": make the random parts of each
+        # sampled batch (e.g. the whole single pool) average exactly to zero.
+        # Removes the leftover pool average that otherwise adds up in phase
+        # in the cascade. Set False for the uncentered behaviour.
+        self.center_pool = True
         self.single_pool_S = None
         self.multi_pool_S = None
         self.single_pool_M = None
@@ -440,11 +460,22 @@ class MatrixPoolManager:
             # t2
             t2_mat[idx] = sigma_p @ matrix_utils.r_sym(t_mat[idx]) @ sigma_p
 
+        if symmetrize and self.unitary_method == "generator":
+            random_part = _assemble_blocks(r_mat, t2_mat, t_mat, r2_mat)
+            return matrix_utils.get_unitary_from_generator(
+                random_part, mean_S, center=self.center_pool
+            )
+        if self.unitary_method not in ("generator", "polar"):
+            raise ValueError(
+                f"unitary_method must be 'generator' or 'polar', "
+                f"got {self.unitary_method!r}"
+            )
+
         if not random_only:
             identity = np.identity(size_of_t, dtype=t_mat.dtype)
             t_mat = t_mat + identity
             t2_mat = t2_mat + identity
-        output = xp.block([[r_mat, t2_mat], [t_mat, r2_mat]])
+        output = _assemble_blocks(r_mat, t2_mat, t_mat, r2_mat)
         if not random_only:
             output = output + mean_S
 

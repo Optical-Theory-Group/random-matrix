@@ -29,6 +29,10 @@ from random_matrix.utils import (
 )
 from random_matrix.utils.types import Numeric, MathematicalFunction
 
+# Cell-integrated kernel datasets in the A-matrix file (see
+# IntegrationTaskPreparer.cell_integrated_kernel)
+CELL_KERNEL_KEYS = ("K_pp", "K_pm", "K_mp")
+
 ALLOWED_INTEGRATION_METHODS = ["cubature", "midpoint", "lattice"]
 ALLOWED_STATISTIC_TYPES = ["mean", "covariance", "pseudo_covariance"]
 WAVE_BLOCKS = [
@@ -407,6 +411,59 @@ class IntegrationTaskList:
 
 
 class IntegrationTaskPreparer:
+    """
+    power_conserving_volumes :
+        Lattice (square) grids only. If True (default), the covariance of a
+        mode-averaged element uses the volume w_i*w_j*sqrt(w_i*w_j) (= w^3 for
+        interior modes) instead of the exact 6D cell-overlap volume. The
+        overlap volume is only 4/9 of w^3 for square cells, so with it the
+        sampled slab scatters ~44% of n*sigma_s*L and the coherent beam does
+        not obey Beer-Lambert. Set to False to use the 6D volumes:
+        IntegrationTaskPreparer.power_conserving_volumes = False
+        Grids that are not lattices always use the 6D overlap volumes, as in
+        the original library; this flag has no effect on them.
+    """
+
+    power_conserving_volumes: bool = True
+
+    # Cell-integrated single-scattering kernel (equal-area radial grids).
+    # The covariance of an element t_ij is proportional to |A|^2 / (k_iz k_jz)
+    # times the cell area. Evaluating that at the cell centre is the midpoint
+    # rule for d^2k / k_z = dOmega, whose 1/k_z singularity at |k_par| -> 1
+    # makes the outermost ring capture far too little scattered power (and
+    # less for p than for s); the error decays only as N_rings^(-1/2). With
+    # this flag the autocorrelations use instead
+    #   K_ij = 1/(a_i a_j) * int_cell_i dOmega int_cell_j dOmega' A A^dag,
+    # integrated in (theta, phi) with Gauss points, where a is the cell's
+    # k_par area. The cells then tile the hemisphere exactly and a layer
+    # scatters the full sigma_sca for both polarisations.
+    cell_integrated_kernel: bool = False
+    cell_quadrature_points: tuple[int, int] = (6, 3)  # (theta, phi) per cell
+    # Counterfactual test only (scratch copy). "physical": Mie kernel as is.
+    # "symmetrised": for every pair of cells, p->p and s->s carry the same power
+    # (their average), and so do p->s and s->p; correlation coefficients are kept.
+    # "swapped": the powers of p and s are exchanged (p->p <-> s->s, p->s <-> s->p).
+    # Both keep reciprocity and the total scattered power of every input.
+    # "same_shape": each input polarisation keeps its own total power into the
+    # block (= hemisphere: t forward, r backward) but both share the
+    # polarisation-averaged angular distribution within it.
+    # "same_hemisphere": each input polarisation keeps its own angular
+    # distribution within the block, but both get the averaged block total.
+    # These two scale by input polarisation only; the library derives the
+    # reciprocal partner elements, so those carry the same factors on their
+    # output polarisation (the matrices stay exactly reciprocal and unitary).
+    kernel_polarisation: str = "physical"
+    # Square (lattice) grids of whole cells, e.g. square_full805: the cells do
+    # not reach |k_par| = 1. If True, the uncovered part of the unit disk is
+    # given to the nearest cell (by centre), so each outer cell integrates over
+    # its square plus the grazing directions just outside it and every input
+    # captures the full sigma_sca. If False only the squares are integrated
+    # (the missing band stays missing).
+    cell_rim_absorb: bool = True
+    # Square cells: sub-squares per side (each becomes one quadrature point with
+    # its exact solid angle) and fine Gauss points per sub-square side.
+    square_sub_cells: int = 3
+    square_fine_points: int = 8
 
     def __init__(
         self,
@@ -705,6 +762,294 @@ class IntegrationTaskPreparer:
             f.create_dataset("kj_y", data=kj_y_array)
             f.create_dataset("kj_z", data=kj_z_array)
 
+        if self.cell_integrated_kernel:
+            self._write_cell_integrated_kernel(path, get_A)
+
+    def _cell_quadrature(self) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        """Gauss directions, solid-angle weights and k_par area of each cell.
+
+        Each cell of an equal-area radial grid is treated as the annular
+        sector r_in <= |k_par| <= r_out, phi_1 <= phi <= phi_2 read off its
+        vertices. Integrating in (theta, phi), d^2k_par / k_z = dOmega =
+        sin(theta) dtheta dphi is smooth, so the rim needs no special care.
+        Cells are returned in the order of propagating_modes_mean_vertices_dict
+        (the order used for the A matrix values).
+        """
+        n_theta, n_phi = self.cell_quadrature_points
+        x_t, w_t = np.polynomial.legendre.leggauss(n_theta)
+        x_p, w_p = np.polynomial.legendre.leggauss(n_phi)
+        centres = self.mode_grid.propagating_modes_mean_vertices_dict
+        vertices = self.mode_grid.propagating_modes_vertices_dict
+        if self._is_square_grid():
+            return self._square_cell_quadrature()
+        cells = []
+        for index, centre in centres.items():
+            v = np.asarray(vertices[index])[:, :2]
+            r = np.hypot(v[:, 0], v[:, 1])
+            r_in, r_out = r.min(), min(r.max(), 1.0)
+            # Azimuths of the non-origin vertices relative to the centre
+            on_arc = v[r > 1e-12]
+            phi_c = np.arctan2(centre[1], centre[0])
+            d_phi = np.angle(
+                np.exp(1j * (np.arctan2(on_arc[:, 1], on_arc[:, 0]) - phi_c))
+            )
+            phi_1, phi_2 = phi_c + d_phi.min(), phi_c + d_phi.max()
+            t_1, t_2 = np.arcsin(r_in), np.arcsin(r_out)
+            theta = (t_2 - t_1) / 2 * x_t + (t_2 + t_1) / 2
+            phi = (phi_2 - phi_1) / 2 * x_p + (phi_2 + phi_1) / 2
+            weights = np.outer(
+                w_t * (t_2 - t_1) / 2 * np.sin(theta), w_p * (phi_2 - phi_1) / 2
+            ).ravel()
+            T, P = np.meshgrid(theta, phi, indexing="ij")
+            T, P = T.ravel(), P.ravel()
+            directions = np.column_stack(
+                (np.sin(T) * np.cos(P), np.sin(T) * np.sin(P), np.cos(T))
+            )
+            area = (r_out**2 - r_in**2) / 2 * (phi_2 - phi_1)
+            cells.append((directions, weights, area))
+
+        solid_angle = sum(w.sum() for _, w, _ in cells)
+        if not np.isclose(solid_angle, 2 * np.pi, rtol=1e-3):
+            raise ValueError(
+                f"Cells cover a solid angle {solid_angle:.5f}, not 2 pi; the "
+                "cell-integrated kernel needs an equal-area radial grid."
+            )
+        return cells
+
+    def _is_square_grid(self) -> bool:
+        """True if every cell is the same axis-aligned square (whole cells only)."""
+        vertices = self.mode_grid.propagating_modes_vertices_dict
+        sides = set()
+        for v in vertices.values():
+            v = np.asarray(v)[:, :2]
+            if len(v) != 4:
+                return False
+            dx, dy = np.ptp(v[:, 0]), np.ptp(v[:, 1])
+            if not np.isclose(dx, dy, rtol=1e-9):
+                return False
+            sides.add(round(dx, 12))
+        return len(sides) == 1
+
+    def _square_cell_quadrature(self) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        """Quadrature for a grid of equal whole squares (k_par cells).
+
+        Each square is split into square_sub_cells^2 sub-squares. Each one is
+        integrated with square_fine_points^2 Gauss points in k_par, weight
+        d^2k / k_z = dOmega, and replaced by a single point: its exact solid
+        angle and the weight-averaged direction. The 1/k_z growth near the rim
+        thus goes into the weights, and only the smooth A A^dag is
+        approximated by its value at the point.
+
+        With cell_rim_absorb the uncovered part of the unit disk (|k_par| up
+        to 1) is sampled on a fine (theta, phi) grid, where dOmega is smooth.
+        Each sample goes to the nearest cell centre and the samples are
+        compressed per cell into a 3 x 3 (theta, phi) set of points in the
+        same way. The uncovered solid angle is then rescaled so that the total
+        is exactly 2 pi (it only absorbs the staircase sampling error).
+        """
+        centres = self.mode_grid.propagating_modes_mean_vertices_dict
+        vertices = self.mode_grid.propagating_modes_vertices_dict
+        index_list = list(centres)
+        c = np.array([np.asarray(centres[i])[:2] for i in index_list])
+        side = np.ptp(np.asarray(vertices[index_list[0]])[:, 0])
+        area = side**2
+        n_sub, n_fine = self.square_sub_cells, self.square_fine_points
+        x_f, w_f = np.polynomial.legendre.leggauss(n_fine)
+
+        def compress(directions, weights, labels):
+            """One point per label: summed weight, weight-averaged unit direction."""
+            out_k, out_w = [], []
+            for lab in np.unique(labels):
+                sel = labels == lab
+                w = weights[sel]
+                k = (directions[sel] * w[:, None]).sum(0)
+                out_k.append(k / np.linalg.norm(k))
+                out_w.append(w.sum())
+            return np.array(out_k), np.array(out_w)
+
+        # --- the squares: fine Gauss per sub-square, compressed to one point each
+        h = side / n_sub
+        u = (np.arange(n_sub) + 0.5) * h - side / 2            # sub-square centres
+        fx = np.repeat(x_f * h / 2, n_fine)
+        fy = np.tile(x_f * h / 2, n_fine)
+        fw = np.outer(w_f, w_f).ravel() * (h / 2) ** 2
+        sub_x = np.repeat(u, n_sub)
+        sub_y = np.tile(u, n_sub)
+        dx = (sub_x[:, None] + fx[None, :]).ravel()            # offsets from the centre
+        dy = (sub_y[:, None] + fy[None, :]).ravel()
+        dw = np.tile(fw, n_sub * n_sub)
+        dlab = np.repeat(np.arange(n_sub * n_sub), len(fw))
+        cells = []
+        for cx, cy in c:
+            kx, ky = cx + dx, cy + dy
+            kz = np.sqrt(1 - kx**2 - ky**2)
+            k3 = np.column_stack((kx, ky, kz))
+            k_pts, w_pts = compress(k3, dw / kz, dlab)
+            cells.append([k_pts, w_pts])
+        covered = sum(w.sum() for _, w in cells)
+        self._rim_absorb_report = dict(covered=covered)
+
+        if self.cell_rim_absorb:
+            key = {tuple(np.round(p / side).astype(int)) for p in c}
+            boundary = np.array([
+                any((n[0] + a, n[1] + b) not in key
+                    for a in (-1, 0, 1) for b in (-1, 0, 1))
+                for n in (tuple(np.round(p / side).astype(int)) for p in c)
+            ])
+            # innermost uncovered radius: inner corner of the boundary cells
+            r0 = np.hypot(np.maximum(np.abs(c[boundary, 0]) - side / 2, 0),
+                          np.maximum(np.abs(c[boundary, 1]) - side / 2, 0)).min()
+            t0 = np.arcsin(min(r0, 1.0))
+            n_t, n_p = 96, 8192
+            x_t2, w_t2 = np.polynomial.legendre.leggauss(n_t)
+            theta = (np.pi / 2 - t0) / 2 * x_t2 + (np.pi / 2 + t0) / 2
+            w_theta = (np.pi / 2 - t0) / 2 * w_t2 * np.sin(theta)
+            phi = (np.arange(n_p) + 0.5) * 2 * np.pi / n_p
+            T, P = np.meshgrid(theta, phi, indexing="ij")
+            T, P = T.ravel(), P.ravel()
+            W = np.outer(w_theta, np.full(n_p, 2 * np.pi / n_p)).ravel()
+            kx, ky, kz = np.sin(T) * np.cos(P), np.sin(T) * np.sin(P), np.cos(T)
+            idx = np.column_stack((np.round(kx / side), np.round(ky / side))).astype(int)
+            uncovered = np.array([tuple(n) not in key for n in idx])
+            kx, ky, kz, W = kx[uncovered], ky[uncovered], kz[uncovered], W[uncovered]
+            Tu, Pu = T[uncovered], P[uncovered]
+            # nearest boundary-cell centre
+            bc = np.where(boundary)[0]
+            owner = np.empty(len(kx), dtype=int)
+            for s in range(0, len(kx), 100000):
+                d2 = ((kx[s:s + 100000, None] - c[bc, 0]) ** 2
+                      + (ky[s:s + 100000, None] - c[bc, 1]) ** 2)
+                owner[s:s + 100000] = bc[np.argmin(d2, axis=1)]
+            scale = (2 * np.pi - covered) / W.sum()
+            self._rim_absorb_report.update(
+                uncovered_sampled=W.sum(), scale=scale,
+                cells_absorbing=len(np.unique(owner)))
+            W = W * scale
+            k3 = np.column_stack((kx, ky, kz))
+            for cell in np.unique(owner):
+                sel = owner == cell
+                t_c, p_c = Tu[sel], Pu[sel]
+                # 3 x 3 bins in theta and in phi (phi relative to the cell centre)
+                p_rel = np.angle(np.exp(1j * (p_c - np.arctan2(c[cell, 1], c[cell, 0]))))
+                tb = np.minimum((3 * (t_c - t_c.min()) / (np.ptp(t_c) + 1e-15)).astype(int), 2)
+                pb = np.minimum((3 * (p_rel - p_rel.min()) / (np.ptp(p_rel) + 1e-15)).astype(int), 2)
+                k_pts, w_pts = compress(k3[sel], W[sel], 3 * tb + pb)
+                cells[cell][0] = np.vstack((cells[cell][0], k_pts))
+                cells[cell][1] = np.concatenate((cells[cell][1], w_pts))
+            solid_angle = sum(w.sum() for _, w in cells)
+            if not np.isclose(solid_angle, 2 * np.pi, rtol=1e-9):
+                raise ValueError(f"square quadrature covers {solid_angle}, not 2 pi")
+        return [(k, w, area) for k, w in cells]
+
+    def missing_cell_kernels(self, path: Path) -> list[str]:
+        """K_* datasets that cell_integrated_kernel needs but path lacks.
+
+        Empty when the flag is off. Lets a cached A-matrix file written
+        without the flag (or by an interrupted run) be completed instead of
+        silently falling back to the centre-point kernel."""
+        if not self.cell_integrated_kernel:
+            return []
+        with h5py.File(path, "r") as f:
+            return [name for name in CELL_KERNEL_KEYS if name not in f]
+
+    def add_cell_integrated_kernel(self, path: Path) -> None:
+        """Write the missing K_* datasets into an existing A-matrix file."""
+        self._write_cell_integrated_kernel(
+            path, self.medium_statistics.get_mean_a_matrix()
+        )
+
+    def _write_cell_integrated_kernel(self, path: Path, get_A: Callable) -> None:
+        """Store K_pp, K_pm, K_mp: cell-averaged A A^dag for every (i, j).
+
+        Datasets already present in path are kept, so an interrupted run
+        resumes where it stopped."""
+        with h5py.File(path, "r") as f:
+            existing = set(f.keys())
+        cells = self._cell_quadrature()
+        num_modes = len(cells)
+        k_all = np.concatenate([k for k, _, _ in cells])
+        w_all = np.concatenate([w for _, w, _ in cells])
+        areas = np.array([a for _, _, a in cells])
+        starts = np.cumsum([0] + [len(w) for _, w, _ in cells[:-1]])
+
+        # (sign of k_z on the input side, sign on the output side), as A_pp etc.
+        for name, s_in, s_out in [("K_pp", 1, 1), ("K_pm", 1, -1), ("K_mp", -1, 1)]:
+            if name in existing:
+                continue
+            kernel = np.empty((num_modes * num_modes, 16), dtype=complex)
+            for i, (k_i, w_i, a_i) in enumerate(
+                self.logger.progress_bar(cells)
+            ):
+                k_in = np.repeat(k_i, len(w_all), axis=0)
+                k_out = np.tile(k_all, (len(w_i), 1))
+                A = get_A(
+                    k_in[:, 0], k_in[:, 1], s_in * k_in[:, 2],
+                    k_out[:, 0], k_out[:, 1], s_out * k_out[:, 2],
+                ).reshape(len(w_i), len(w_all), 4)
+                A = A * np.sqrt(np.outer(w_i, w_all))[..., np.newaxis]
+                # sum over input points: (output points, 4, 4) -> (.., 16)
+                outer = np.einsum("pna,pnb->nab", A, A.conj()).reshape(-1, 16)
+                per_cell = np.add.reduceat(outer, starts, axis=0)
+                kernel[i * num_modes : (i + 1) * num_modes] = per_cell / (
+                    a_i * areas[:, np.newaxis]
+                )
+            kernel = self._polarisation_counterfactual(kernel)
+            with h5py.File(path, "a") as f:
+                f.create_dataset(name, data=kernel)
+
+    def _polarisation_counterfactual(self, kernel: np.ndarray) -> np.ndarray:
+        """Apply kernel_polarisation to a (pairs, 16) kernel.
+
+        The 16 entries are the 4x4 covariance of vec(A), with A a 2x2 matrix
+        (rows: output theta/p, phi/s; columns: input p, s), vec index
+        k = 2 * output + input. Diagonal entries 0, 5, 10, 15 are the powers
+        p<-p, p<-s, s<-p, s<-s. New powers P' are imposed by K' = D K D with
+        D = diag(sqrt(P'/P)), which keeps every correlation coefficient and
+        keeps K' positive semi-definite.
+        """
+        mode = self.kernel_polarisation
+        if mode == "physical":
+            return kernel
+        if mode in ("same_shape", "same_hemisphere"):
+            return self._input_polarisation_counterfactual(kernel, mode)
+        P = kernel[:, [0, 5, 10, 15]].real                 # pp, p<-s, s<-p, ss
+        if mode == "symmetrised":
+            co, cross = (P[:, 0] + P[:, 3]) / 2, (P[:, 1] + P[:, 2]) / 2
+            new = np.stack([co, cross, cross, co], axis=1)
+        elif mode == "swapped":
+            new = P[:, [3, 2, 1, 0]]
+        else:
+            raise ValueError(f"unknown kernel_polarisation {mode!r}")
+        D = np.sqrt(np.divide(new, P, out=np.zeros_like(P), where=P > 0))
+        K = kernel.reshape(-1, 4, 4) * D[:, :, None] * D[:, None, :]
+        return K.reshape(-1, 16)
+
+    def _input_polarisation_counterfactual(self, kernel: np.ndarray, mode: str) -> np.ndarray:
+        """Rescale the power leaving each input polarisation (see kernel_polarisation).
+
+        Rows of kernel are ordered (input mode i) * num_modes + (output mode j).
+        T_a(j) = power from input polarisation a into cell j (summed over output
+        polarisations); H_a = sum_j T_a(j) is its total into this block and
+        S_a(j) = T_a(j) / H_a its angular shape. vec index k = 2 * b + a, so the
+        factor f_a(j) multiplies the entries with input polarisation a through
+        K' = D K D, D_k = sqrt(f_a): correlation coefficients are unchanged.
+        """
+        n = self.mode_grid.num_propagating
+        K = kernel.reshape(n, n, 4, 4)
+        diag = np.einsum("ijkk->ijk", K).real                  # (i, j, k)
+        T = np.stack([diag[..., 0] + diag[..., 2],             # input p: p<-p + s<-p
+                      diag[..., 1] + diag[..., 3]], axis=-1)   # input s: p<-s + s<-s
+        H = T.sum(axis=1, keepdims=True)                       # (i, 1, a)
+        if mode == "same_shape":
+            shape = (T / H).mean(axis=-1, keepdims=True)       # averaged shape
+            target = H * shape
+        else:                                                  # same_hemisphere
+            target = T / H * H.mean(axis=-1, keepdims=True)
+        f = np.divide(target, T, out=np.ones_like(T), where=T > 0)   # (i, j, a)
+        D = np.sqrt(f[..., [0, 1, 0, 1]])                      # k = 2b + a -> a = k % 2
+        K = K * D[..., :, None] * D[..., None, :]
+        return K.reshape(-1, 16)
+
     def calculate_volumes_lattice(self, path: Path) -> None:
         """Pre-compute volumes for faster computation of statistics
         later on"""
@@ -795,14 +1140,36 @@ class IntegrationTaskPreparer:
 
         # Load appropriate pre-computed A matrix values
         a_matrix_values_key_map = {"t": "A_pp", "r": "A_pm", "r2": "A_mp"}
+        kernel_key = {"t": "K_pp", "r": "K_pm", "r2": "K_mp"}[block_key]
+        # The stored ki_z, kj_z are unsigned. The depth phase needs the signed
+        # k_z of the block (as in the mean integrand): in reflection the two
+        # k_z add, in transmission they subtract.
+        s_i = -1.0 if block_key in {"r2", "t2"} else 1.0
+        s_j = -1.0 if block_key in {"r", "t2"} else 1.0
         with h5py.File(a_matrix_values_path, "r") as f:
             A_matrix_values = f[a_matrix_values_key_map[block_key]][:]
             ki_z_array = f["ki_z"][:]
             kj_z_array = f["kj_z"][:]
+            # Cell-integrated kernel, if it was computed (see class docstring)
+            cell_kernel = f[kernel_key][:] if kernel_key in f else None
 
         # Load the weights
         with open(volumes_path, "rb") as f:
             volumes = pickle.load(f)
+
+        # Power-conserving normalisation (see class docstring), lattice grids
+        # only. For an interior cell the overlap volume is a fixed fraction of
+        # w^3 (4/9 for squares); cross-correlations are rescaled by the same
+        # factor so correlation coefficients are unchanged. Other grids use
+        # the 6D overlap volumes from calculate_volumes.
+        power_conserving = (
+            self.power_conserving_volumes and self.mode_grid.is_lattice
+        )
+        if power_conserving and (0, 0) in volumes:
+            central_weight = weights_dict[self.mode_grid.central_index]
+            interior_volume_scale = central_weight**3 / volumes[(0, 0)]
+        else:
+            interior_volume_scale = None
 
         # Begin main quadruple index loop
         reciprocity_correction = int((num_modes - 1) // 2)
@@ -814,7 +1181,18 @@ class IntegrationTaskPreparer:
             v_sequence = mode_indices.index(v)
             # Determine domain volume. If it's an auto-correlation, it might
             # be an edge mode, which will have smaller area.
-            if i == u and j == v:
+            if power_conserving:
+                if i == u and j == v:
+                    wi_, wj_ = weights_dict[i], weights_dict[j]
+                    volume = wi_ * wj_ * np.sqrt(wi_ * wj_)
+                elif interior_volume_scale is None:
+                    raise ValueError(
+                        "Cross-correlations need a lattice grid with a "
+                        "central mode; this grid has none."
+                    )
+                else:
+                    volume = volumes[(0, 0)] * interior_volume_scale
+            elif i == u and j == v:
                 volume = volumes.get((i, j)) or volumes.get((j, i))
             else:
                 volume = volumes[(0, 0)]
@@ -834,16 +1212,23 @@ class IntegrationTaskPreparer:
             weight_factor = 1.0 / np.sqrt(wi * wj * wu * wv)
             A_ij = A_matrix_values[ij_val]
             A_uv = A_matrix_values[uv_val]
-            sinc_factor = special_functions.sinc(
-                k * L * (ki_z - kj_z - ku_z + kv_z)
-            )
+            # Depth average over -L/2 < z < L/2 gives L * sinc(k L dQ_z / 2):
+            # the 1/2 makes the covariance describe a slab of thickness L,
+            # like the mean and the prefactor n L / k^2 (it was missing).
+            # dQ_z uses the signed k_z of the block (r, r2: k_iz + k_jz).
+            dQ_z = (s_i * ki_z - s_j * kj_z) - (s_i * ku_z - s_j * kv_z)
+            sinc_factor = special_functions.sinc(0.5 * k * L * dQ_z)
+            if cell_kernel is not None and i == u and j == v:
+                # Cell average of A A^dag / (k_z k_z'); sinc = 1 here
+                kernel = cell_kernel[ij_val]
+            else:
+                kernel = sec_factor * np.outer(A_ij, A_uv.conj()).ravel()
             covariance = (
                 volume
                 * const_factor
-                * sec_factor
                 * sinc_factor
                 * weight_factor
-                * np.outer(A_ij, A_uv.conj()).ravel()
+                * kernel
             )[np.newaxis, :]
             new_result = IntegrationResult(
                 "covariance",

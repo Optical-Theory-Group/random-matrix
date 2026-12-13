@@ -291,6 +291,16 @@ class InputStatisticsManager:
     def calculate_a_matrix_values(self) -> None:
         """Pre-compute A matrix values"""
         if self.paths.a_matrix_values.exists():
+            preparer = self.integration_task_preparer
+            missing = preparer.missing_cell_kernels(self.paths.a_matrix_values)
+            if missing:
+                # Cached file predates cell_integrated_kernel=True (or a run
+                # was interrupted): add only the kernels, keep the A values.
+                with self.logger.log("cell_kernel", keys=", ".join(missing)):
+                    preparer.add_cell_integrated_kernel(
+                        self.paths.a_matrix_values
+                    )
+                return
             with self.logger.log("a_matrix_values_exists"):
                 return
 

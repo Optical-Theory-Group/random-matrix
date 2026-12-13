@@ -12,6 +12,7 @@ These are:
 from_tiling        -Periodic tiling pattern
 from_dr_dt         -Polar grid from radial and angular spacings
 from_rt_vals       -Polar grid from arrays of radial and angular values
+from_equal_area_rings -Radial grid whose modes all have the same area
 from_dx_dy (X)     -Rectangular grid from (x,y) lattice spacings
 from_xy_vals (X)   -Rectangular grid from x and y boudary values
 from_random        -Random grid from randomly generated points
@@ -51,6 +52,7 @@ def from_tiling(
     rotation_angle: float = 0.0,
     translation_vector: npt.NDArray[np.float64] = np.array([0.0, 0.0]),
     grid_wave_type: str = "propagating",
+    include_cut_modes: bool = True,
 ) -> ModeGrid:
     """Generate ModeGrid from a tiling.
 
@@ -86,12 +88,23 @@ def from_tiling(
             "propagating"
             "evanescent"
             "all"
+        include_cut_modes : bool
+            If False, tiles that are cut by the unit circle are dropped, so
+            that every propagating mode is a complete tile of the same area.
+            The grid then stops short of |k_par| = 1. Only implemented for
+            grid_wave_type="propagating".
 
     Returns
     -------
         ModeGrid
             The ModeGrid object.
     """
+
+    if not include_cut_modes and grid_wave_type != "propagating":
+        raise ValueError(
+            "include_cut_modes=False is only implemented for "
+            'grid_wave_type="propagating".'
+        )
 
     base_lattice: Iterator[npt.NDArray[np.float64]] = _generate_base_lattice(
         side_length=side_length,
@@ -107,6 +120,14 @@ def from_tiling(
         rotation_angle=rotation_angle,
         translation_vector=translation_vector,
     )
+
+    if not include_cut_modes:
+        # A convex tile lies inside the unit circle if all its corners do.
+        vertices_list = (
+            vertices
+            for vertices in vertices_list
+            if np.all(np.linalg.norm(vertices, axis=1) <= 1.0)
+        )
 
     return _get_mode_grid(
         vertices_list=vertices_list,
@@ -295,6 +316,131 @@ def from_data() -> None:
 # -------------------------------------------------------------------------
 # Private constructor methods
 # -------------------------------------------------------------------------
+
+
+def from_equal_area_rings(
+    num_rings: int,
+    sectors_in_first_ring: int = 4,
+    max_arc_step: float = np.deg2rad(5.0),
+    rotation_angle: float = 0.0,
+    sectors_per_ring: Any = None,
+) -> ModeGrid:
+    """Radial grid in which every mode has the same area.
+
+    Ring m (m = 1 is the central disc) is cut into
+    sectors_in_first_ring * (2m - 1) sectors, so the number of sectors grows
+    with the ring area and the cells stay roughly as wide as they are long.
+    The grid has num_rings**2 * sectors_in_first_ring propagating modes, no
+    central mode and no evanescent modes.
+
+    Equal areas are needed for the power-conserving covariance
+    (IntegrationTaskPreparer.power_conserving_volumes): with one state per
+    cell, a matrix can only be reciprocal and conserve power for every input
+    if all cells have the same weight.
+
+    The library integrates over the convex hull of a mode's vertices and uses
+    the hull area as its weight, so each cell is a polygon: its arcs are
+    replaced by chords of at most max_arc_step. The ring radii are chosen so
+    that the hull areas are equal to machine precision and the outermost
+    radius is exactly 1; they differ from m / num_rings by a fraction of a
+    percent. The hull of a cell includes the thin segment under its inner
+    chord, which also belongs to the ring inside it. This overlap is largest
+    in ring 2 (about 1.5 % of a cell for 4 first-ring sectors) and decreases
+    outwards.
+
+    Parameters
+    ----------
+        num_rings : int
+            Number of rings between |k_par| = 0 and 1.
+        sectors_in_first_ring : int
+            Number of sectors of the central disc. Must be even, so that
+            every mode has a reciprocal partner at -k_par.
+        max_arc_step : float
+            Largest angle (radians) subtended by one chord of a cell boundary.
+        rotation_angle : float
+            Angle by which the grid is rotated.
+        sectors_per_ring : sequence of int, optional
+            Explicit number of sectors of each ring (all even), overriding
+            num_rings and sectors_in_first_ring. Used to split the outermost
+            ring radially while keeping every cell the same area (scratch
+            copy: rim-resolution test).
+
+    Returns
+    -------
+        ModeGrid
+            The ModeGrid object (is_lattice=False).
+    """
+    if num_rings < 1:
+        raise ValueError("num_rings must be at least 1.")
+    if sectors_in_first_ring < 2 or sectors_in_first_ring % 2 != 0:
+        raise ValueError(
+            "sectors_in_first_ring must be even and at least 2, otherwise "
+            "the grid is not reciprocal."
+        )
+
+    ring_numbers = np.arange(1, num_rings + 1)
+    num_sectors = sectors_in_first_ring * (2 * ring_numbers - 1)
+    if sectors_per_ring is not None:
+        num_sectors = np.asarray(sectors_per_ring, dtype=int)
+        if np.any(num_sectors % 2):
+            raise ValueError("Every ring needs an even number of sectors.")
+        num_rings = len(num_sectors)
+    sector_angles = 2 * np.pi / num_sectors
+    num_chords = np.maximum(
+        2, np.ceil(sector_angles / max_arc_step).astype(int)
+    )
+
+    # Hull area of a cell of ring m with outer radius r_m, inner radius
+    # r_(m-1), sector angle dt and K chords on the outer arc:
+    #   r_m^2 * K * sin(dt / K) / 2 - r_(m-1)^2 * sin(dt) / 2
+    # Setting this equal to the same area for all rings gives r_m^2 = area *
+    # c_m with the recursion below; r_M = 1 fixes the area.
+    c = np.zeros(num_rings)
+    previous = 0.0
+    for m in range(num_rings):
+        c[m] = (2.0 + previous * np.sin(sector_angles[m])) / (
+            num_chords[m] * np.sin(sector_angles[m] / num_chords[m])
+        )
+        previous = c[m]
+    radii = np.sqrt(c / c[-1])
+    radii[-1] = 1.0
+    inner_radii = np.append(0.0, radii[:-1])
+
+    def boundary_dicts() -> Iterator[dict[str, Any]]:
+        for m in range(num_rings):
+            r_in, r_out = inner_radii[m], radii[m]
+            dt, K = sector_angles[m], num_chords[m]
+            # Points on the straight edges, spaced like the outer chords, so
+            # that the mean of the vertices (Mode.center) is close to the
+            # centroid of the cell.
+            num_edge_points = max(
+                0, int(round((r_out - r_in) / (r_out * dt / K))) - 1
+            )
+            edge_radii = np.linspace(r_in, r_out, num_edge_points + 2)[1:-1]
+            for sector in range(num_sectors[m]):
+                t_1 = sector * dt
+                t_vals = t_1 + dt * np.arange(K + 1) / K
+                polar = [np.column_stack((np.full(K + 1, r_out), t_vals))]
+                if r_in > 0:
+                    polar.append(
+                        np.column_stack((np.full(K + 1, r_in), t_vals))
+                    )
+                else:
+                    polar.append(np.array([[0.0, 0.0]]))
+                for t_edge in (t_1, t_1 + dt):
+                    polar.append(
+                        np.column_stack(
+                            (edge_radii, np.full(len(edge_radii), t_edge))
+                        )
+                    )
+                vertices = geometry_utils.polar_to_cartesian(np.vstack(polar))
+                vertices = geometry_utils.rotate_points(
+                    vertices, rotation_angle
+                )
+                yield {"vertices": vertices, "arc_points_list": []}
+
+    mode_list = list(_get_mode_list(boundary_dicts()))
+    return ModeGrid(mode_list=mode_list, r_lim=1.0, is_lattice=False)
 
 
 def _get_mode_grid(

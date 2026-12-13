@@ -41,12 +41,10 @@ def get_A_scattering_plane(
 
     djx = ((x**2.0 - 2.0) * np.sin(x) + 2.0 * x * np.cos(x)) / x**3.0
     djmrx = (
-        ((mrs * x) ** 2.0 - 2.0) * np.sin(mrs * x)
-        + 2.0 * mrs * x * np.cos(mrs * x)
+        ((mrs * x) ** 2.0 - 2.0) * np.sin(mrs * x) + 2.0 * mrs * x * np.cos(mrs * x)
     ) / (mrs * x) ** 3
     djmlx = (
-        ((mls * x) ** 2.0 - 2.0) * np.sin(mls * x)
-        + 2.0 * mls * x * np.cos(mls * x)
+        ((mls * x) ** 2.0 - 2.0) * np.sin(mls * x) + 2.0 * mls * x * np.cos(mls * x)
     ) / (mls * x) ** 3
 
     yx_0 = -np.cos(x) / x
@@ -160,15 +158,9 @@ def get_A_scattering_plane(
         c = 1j * (WR * AL - WL * AR) / (WL * VR + VL * WR)
         d = -c
 
-        S_1 = S_1 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (
-            a * new_pi + b * new_tau
-        )
-        S_2 = S_2 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (
-            a * new_tau + b * new_pi
-        )
-        S_3 = S_3 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (
-            c * (new_tau + b * new_pi)
-        )
+        S_1 = S_1 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (a * new_pi + b * new_tau)
+        S_2 = S_2 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (a * new_tau + b * new_pi)
+        S_3 = S_3 + (2.0 * n + 1.0) / (n * (n + 1.0)) * (c * (new_tau + new_pi))
         S_4 = -S_3
 
     A = np.stack([S_2, S_3, S_4, S_1], axis=-1)
@@ -198,9 +190,7 @@ def get_A(
     # Get A in the scattering plane
     mu = ki_x * kj_x + ki_y * kj_y + ki_z * kj_z
     A_scattering_plane = get_A_scattering_plane(mu, x, m, brg)
-    output = (T_j @ A_scattering_plane.reshape(length, 2, 2) @ T_i).reshape(
-        length, 4
-    )
+    output = (T_j @ A_scattering_plane.reshape(length, 2, 2) @ T_i).reshape(length, 4)
     return output
 
 

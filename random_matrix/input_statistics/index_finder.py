@@ -26,7 +26,13 @@ class IndexFinder:
     logger :
         Logging object used to print information to the console and time
         different operations.
+    include_memory_effect :
+        If False, only autocorrelations are kept in the covariance, even on
+        lattice grids. Set on the class before building the
+        InputStatisticsManager: IndexFinder.include_memory_effect = False
     """
+
+    include_memory_effect: bool = True
 
     def __init__(
         self,
@@ -267,6 +273,7 @@ class IndexFinder:
             elements=elements,
             progress_bar=self.logger.progress_bar,
             is_lattice=is_lattice,
+            include_memory_effect=self.include_memory_effect,
         )
         partial_elements = array_utils.split_list(elements, num_processes)
 
@@ -290,6 +297,7 @@ class IndexFinder:
         elements: list[tuple[int, int, int]],
         progress_bar: Any,
         is_lattice: bool,
+        include_memory_effect: bool = True,
     ) -> dict[str, list[tuple[int, int, int, int]]]:
         """Get indices of 2x2 blocks in the pp section of the scattering
         matrix for which the mean needs to be calculated.
@@ -355,8 +363,9 @@ class IndexFinder:
                     )
                     continue
 
-                # Don't do non-auto-correlations if it's not a lattice.
-                if not is_lattice:
+                # Don't do non-auto-correlations if it's not a lattice, or if
+                # memory effect correlations are switched off.
+                if not is_lattice or not include_memory_effect:
                     continue
 
                 # Skip correlations for small edge modes
