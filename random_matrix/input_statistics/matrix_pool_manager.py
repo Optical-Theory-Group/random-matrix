@@ -620,6 +620,7 @@ class MatrixPoolManager:
 
         matrix_type takes three options: "S", "M" or "both"
         """
+        print("Sampling S matrices...")
         S_matrices = self.S_sampler(
             num_matrices, symmetrize, use_cupy, seed, random_only
         )
